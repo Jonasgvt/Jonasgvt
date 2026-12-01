@@ -4,6 +4,7 @@ import re
 import time
 import hmac
 import uuid
+import pickle
 import tempfile
 from datetime import datetime, timedelta
 
@@ -275,6 +276,47 @@ def verificar_senha():
                         st.error("❌ Credencial inválida.")
     st.markdown('</div>', unsafe_allow_html=True)
     return False
+
+
+# ---------------------------------------------------------
+# CHECKPOINT EM DISCO (EVITA RECOMEÇAR DO ZERO)
+# ---------------------------------------------------------
+def _caminho_checkpoint(session_uid):
+    return os.path.join(tempfile.gettempdir(), f"zuq_checkpoint_{session_uid}.pkl")
+
+
+def carregar_checkpoint(session_uid):
+    caminho = _caminho_checkpoint(session_uid)
+    if not os.path.exists(caminho):
+        return None
+    try:
+        with open(caminho, "rb") as f:
+            dados = pickle.load(f)
+        if isinstance(dados, dict) and "df_relatorio" in dados and "proximo_idx" in dados:
+            return dados
+    except Exception:
+        pass
+    return None
+
+
+def salvar_checkpoint(session_uid, payload):
+    caminho = _caminho_checkpoint(session_uid)
+    tmp_path = caminho + ".tmp"
+    try:
+        with open(tmp_path, "wb") as f:
+            pickle.dump(payload, f)
+        os.replace(tmp_path, caminho)
+    except Exception:
+        pass
+
+
+def limpar_checkpoint(session_uid):
+    for p in (_caminho_checkpoint(session_uid), _caminho_checkpoint(session_uid) + ".tmp"):
+        if os.path.exists(p):
+            try:
+                os.remove(p)
+            except Exception:
+                pass
 
 
 # ---------------------------------------------------------
@@ -1081,10 +1123,7 @@ def _parse_data_hora_zuq(texto_dt):
 
 
 def _extrair_km_linha_odometro(texto_linha):
-    """
-    Extrai o valor completo de quilometragem antes de 'km' (ex.: '23.082 km' ou '23 082 km' -> 23082),
-    evitando capturar apenas os 3 últimos dígitos após o separador de milhar.
-    """
+    """Extrai o valor completo de quilometragem antes de 'km' (ex.: '23.082 km' -> 23082)."""
     if not texto_linha:
         return 0
     txt_norm = re.sub(r'\s+', ' ', str(texto_linha)).strip()
@@ -1336,25 +1375,47 @@ def executar_checkup_km_zuq(df, URL_ZUQ, USUARIO, SENHA, log_container, progress
 
 
 # ---------------------------------------------------------
-# AUTOMAÇÃO DE LANÇAMENTO E EDIÇÃO ZUQ
+# AUTOMAÇÃO DE LANÇAMENTO E EDIÇÃO ZUQ (COM CHECKPOINT)
 # ---------------------------------------------------------
 def lancar_no_zuq(df, URL_ZUQ, USUARIO, SENHA, FORNECEDOR, log_container, progress_bar,
-                  ui, pular_criticos=True, simular=False, stop_flag_path=None):
+                  ui, pular_criticos=True, simular=False, stop_flag_path=None,
+                  retomar=False, session_uid=None):
     df = df.assign(
         _dt_ord=pd.to_datetime(df['data'].astype(str).str.strip(), format='%d/%m/%Y', errors='coerce'),
         _hr_ord=df['hora'].astype(str).str.strip()
     ).sort_values(by=["placa", "_dt_ord", "_hr_ord"], kind="stable").drop(columns=["_dt_ord", "_hr_ord"]).reset_index(drop=True)
 
-    df_relatorio = df.copy()
-    df_relatorio['status_lancamento'] = 'Pendente'
-    df_relatorio['data_processamento'] = ''
-    df_relatorio['observacao'] = ''
-    df_relatorio['segundos'] = 0.0
-
-    contadores = dict(ok=0, atualizados=0, criados=0, erros=0)
     total_registros = len(df)
-    t0 = time.time()
     rot_atual, rot_cria = (("Atualizariam", "Criariam") if simular else ("Atualizados", "Criados"))
+
+    ckpt = carregar_checkpoint(session_uid) if (retomar and session_uid) else None
+    if ckpt and len(ckpt.get("df_relatorio", [])) == total_registros:
+        df_relatorio = ckpt["df_relatorio"].copy()
+        contadores = dict(ckpt.get("contadores", dict(ok=0, atualizados=0, criados=0, erros=0)))
+        tempo_previo = float(ckpt.get("tempo_acumulado", 0.0))
+        start_idx = int(ckpt.get("proximo_idx", 0))
+        mapa_diag_km = dict(ckpt.get("mapa_diag_km", {}))
+        placas_inexistentes_zuq = set(ckpt.get("placas_inexistentes_zuq", set()))
+        placas_mapeadas_zuq = dict(ckpt.get("placas_mapeadas_zuq", {}))
+        log_container.info(f"♻️ Retomando do checkpoint a partir do registro {start_idx + 1}/{total_registros} ({tempo_previo:.0f}s já acumulados)...")
+    else:
+        df_relatorio = df.copy()
+        df_relatorio['status_lancamento'] = 'Pendente'
+        df_relatorio['data_processamento'] = ''
+        df_relatorio['observacao'] = ''
+        df_relatorio['segundos'] = 0.0
+        df_relatorio['diagnostico_hodometro'] = ''
+        contadores = dict(ok=0, atualizados=0, criados=0, erros=0)
+        tempo_previo = 0.0
+        start_idx = 0
+        mapa_diag_km = {}
+        placas_inexistentes_zuq = set()
+        placas_mapeadas_zuq = {}
+
+    t0 = time.time()
+
+    def tempo_total_atual():
+        return tempo_previo + (time.time() - t0)
 
     def atualizar_kpis():
         proc = contadores['ok'] + contadores['atualizados'] + contadores['criados']
@@ -1365,7 +1426,7 @@ def lancar_no_zuq(df, URL_ZUQ, USUARIO, SENHA, FORNECEDOR, log_container, progre
             'criados': (rot_cria, contadores['criados']),
             'erros': ("Erros / Ignorados", contadores['erros']),
             'taxa': ("Taxa de sucesso", f"{proc / feitos * 100:.0f}%" if feitos else "—"),
-            'tempo': ("Tempo decorrido", f"{time.time() - t0:.0f}s"),
+            'tempo': ("Tempo decorrido", f"{tempo_total_atual():.0f}s"),
         }
         for k, (rot, val) in vals.items():
             ui[k].metric(rot, val)
@@ -1377,11 +1438,23 @@ def lancar_no_zuq(df, URL_ZUQ, USUARIO, SENHA, FORNECEDOR, log_container, progre
         df_relatorio.at[idx, 'data_processamento'] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         df_relatorio.at[idx, 'observacao'] = obs
         df_relatorio.at[idx, 'segundos'] = round(time.time() - t_ini, 1)
-        if (idx + 1) % 5 == 0 or (idx + 1) == total_registros:
-            st.session_state["resultado"] = {
-                "df": df_relatorio.copy(), "tempo": time.time() - t0,
-                "parcial": True, "simulacao": simular
-            }
+
+        t_tot = tempo_total_atual()
+        st.session_state["resultado"] = {
+            "df": df_relatorio.copy(), "tempo": t_tot,
+            "parcial": (idx + 1) < total_registros, "simulacao": simular
+        }
+        if session_uid:
+            salvar_checkpoint(session_uid, {
+                "df_relatorio": df_relatorio.copy(),
+                "contadores": dict(contadores),
+                "tempo_acumulado": t_tot,
+                "proximo_idx": idx + 1,
+                "mapa_diag_km": dict(mapa_diag_km),
+                "placas_inexistentes_zuq": set(placas_inexistentes_zuq),
+                "placas_mapeadas_zuq": dict(placas_mapeadas_zuq),
+                "simulacao": simular,
+            })
         atualizar_kpis()
 
     atualizar_kpis()
@@ -1411,44 +1484,45 @@ def lancar_no_zuq(df, URL_ZUQ, USUARIO, SENHA, FORNECEDOR, log_container, progre
         executar_com_retry(acao_login, max_tentativas=3, log_container=log_container)
         log_container.info("🔐 Autenticação efetuada com sucesso.")
 
-        # FASE 1: Pré-análise cronológica de Hodômetro antes de qualquer entrada
-        df_chk_direto = executar_checkup_km_zuq(
-            df, URL_ZUQ, USUARIO, SENHA, log_container, progress_bar,
-            driver_externo=driver, wait_externo=wait
-        )
-        mapa_diag_km = {}
-        if df_chk_direto is not None and not df_chk_direto.empty:
-            st.session_state["checkup_km_df"] = df_chk_direto.drop(columns=["_chave"], errors="ignore")
-            for _, r_chk in df_chk_direto.iterrows():
-                mapa_diag_km[r_chk["_chave"]] = str(r_chk["Diagnóstico KM"])
-            qtd_conflitos = int(df_chk_direto["Diagnóstico KM"].astype(str).str.startswith("❌").sum())
-            if qtd_conflitos > 0:
-                log_container.warning(f"⚠️ Pré-análise detectou {qtd_conflitos} conflito(s) de odômetro na linha do tempo. Iniciando Fase 2 com proteção ativa...")
-            else:
-                log_container.info("✅ KMs validados na linha do tempo do Hodômetro. Iniciando Fase 2 (entradas)...")
-        df_relatorio['diagnostico_hodometro'] = ''
+        # FASE 1: Pré-análise cronológica de Hodômetro (se ainda não foi carregada do checkpoint)
+        if not mapa_diag_km:
+            df_chk_direto = executar_checkup_km_zuq(
+                df, URL_ZUQ, USUARIO, SENHA, log_container, progress_bar,
+                driver_externo=driver, wait_externo=wait
+            )
+            if df_chk_direto is not None and not df_chk_direto.empty:
+                st.session_state["checkup_km_df"] = df_chk_direto.drop(columns=["_chave"], errors="ignore")
+                for _, r_chk in df_chk_direto.iterrows():
+                    mapa_diag_km[r_chk["_chave"]] = str(r_chk["Diagnóstico KM"])
+                qtd_conflitos = int(df_chk_direto["Diagnóstico KM"].astype(str).str.startswith("❌").sum())
+                if qtd_conflitos > 0:
+                    log_container.warning(f"⚠️ Pré-análise detectou {qtd_conflitos} conflito(s) de odômetro na linha do tempo. Iniciando Fase 2 com proteção ativa...")
+                else:
+                    log_container.info("✅ KMs validados na linha do tempo do Hodômetro. Iniciando Fase 2 (entradas)...")
+        else:
+            log_container.info("🩺 Diagnósticos de Hodômetro recuperados do checkpoint. Pulando Fase 1...")
 
         base_url = URL_ZUQ.rsplit('/secure', 1)[0] if '/secure' in URL_ZUQ else URL_ZUQ.rstrip('/')
         ultima_placa_filtrada = ""
-        placas_inexistentes_zuq = set()
-        placas_mapeadas_zuq = {}
 
-        for idx, row in df.iterrows():
+        for idx in range(start_idx, total_registros):
+            row = df.iloc[idx]
+
             if stop_flag_path and os.path.exists(stop_flag_path):
-                log_container.warning("🛑 Execução interrompida pelo utilizador! Salvando progresso parcial...")
+                log_container.warning(f"🛑 Execução interrompida pelo utilizador no item {idx + 1}/{total_registros}! Checkpoint salvo.")
                 st.session_state["resultado"] = {
-                    "df": df_relatorio.copy(), "tempo": time.time() - t0,
+                    "df": df_relatorio.copy(), "tempo": tempo_total_atual(),
                     "parcial": True, "simulacao": simular
                 }
                 break
 
             t_ini = time.time()
-            feitos = idx
-            if feitos > 0:
-                eta = (time.time() - t0) / feitos * (total_registros - feitos)
+            feitos_sessao = idx - start_idx
+            if feitos_sessao > 0:
+                eta = (time.time() - t0) / feitos_sessao * (total_registros - idx)
                 texto_prog = f"Processando {idx + 1} de {total_registros} · ETA ~{int(eta)}s"
             else:
-                texto_prog = f"Processando 1 de {total_registros}"
+                texto_prog = f"Processando {idx + 1} de {total_registros}"
             progress_bar.progress((idx + 1) / total_registros, text=texto_prog)
 
             placa_str = re.sub(r'[^A-Z0-9]', '', str(row['placa']).upper())
@@ -1604,7 +1678,7 @@ def lancar_no_zuq(df, URL_ZUQ, USUARIO, SENHA, FORNECEDOR, log_container, progre
                 sel_el = wait.until(EC.presence_of_element_located(
                     (By.XPATH, "//select[@ng-model='fuel.payable.id'] | //label[contains(.,'Combustível')]/following::select[1]")
                 ))
-                WebDriverWait(driver, 2.0).until(
+                WebDriverWait(driver, 2.5).until(
                     lambda d: len(Select(sel_el).options) > 1 or sel_el.get_attribute("disabled") is not None
                 )
 
@@ -1687,14 +1761,14 @@ def lancar_no_zuq(df, URL_ZUQ, USUARIO, SENHA, FORNECEDOR, log_container, progre
         log_container.success("🎉 Processamento e conciliação finalizados!")
 
     except Exception as e:
-        log_container.error(f"❌ Erro crítico: {e}")
+        log_container.error(f"❌ Erro crítico (progresso salvo no checkpoint): {e}")
     finally:
         try:
             driver.quit()
         except Exception:
             pass
 
-    return df_relatorio, time.time() - t0
+    return df_relatorio, tempo_total_atual()
 
 
 # ---------------------------------------------------------
@@ -1707,7 +1781,7 @@ def mostrar_resultado():
     df_res, tempo = res["df"], res["tempo"]
     prefixo = "simulacao" if res.get("simulacao") else "relatorio"
     if res.get("parcial"):
-        st.warning("⚠️ Resultado PARCIAL: a execução foi interrompida (ou a página recarregou). Registros 'Pendente' não foram processados.")
+        st.warning("⚠️ Resultado PARCIAL: a execução foi interrompida ou falhou antes do fim. Use a opção de retomar para continuar do ponto salvo.")
     if res.get("simulacao"):
         st.info("🧪 Relatório de SIMULAÇÃO: nada foi salvo no ZUQ.")
 
@@ -1752,7 +1826,8 @@ def mostrar_resultado():
 
     if qtd_falhas > 0 and not res.get("simulacao"):
         if c_reproc.button(f"🔄 Carregar {qtd_falhas} falha(s) para reprocessar", **STRETCH):
-            cols_orig = [c for c in df_res.columns if c not in ('status_lancamento', 'data_processamento', 'observacao', 'segundos')]
+            cols_orig = [c for c in df_res.columns if c not in ('status_lancamento', 'data_processamento', 'observacao', 'segundos', 'diagnostico_hodometro')]
+            limpar_checkpoint(st.session_state.get("session_uid", ""))
             st.session_state["dados_df"] = auditar_e_validar_dados(df_res.loc[falhas_mask, cols_orig].reset_index(drop=True))
             st.session_state["dados_final"] = st.session_state["dados_df"]
             st.session_state["resultado"] = None
@@ -1854,6 +1929,7 @@ if verificar_senha():
         if uploaded_files:
             file_id = "|".join(sorted(f"{f.name}_{f.size}" for f in uploaded_files))
             if st.session_state.get("ultimo_arquivo_id") != file_id:
+                limpar_checkpoint(st.session_state["session_uid"])
                 st.session_state["dados_df"] = extrair_dados_multiplos_arquivos(uploaded_files)
                 st.session_state["ultimo_arquivo_id"] = file_id
                 st.session_state["resultado"] = None
@@ -1936,6 +2012,10 @@ if verificar_senha():
         simular = st.checkbox("🧪 Modo simulação (analisa e mostra o que faria, sem salvar nada no ZUQ)", value=True)
 
         stop_flag_path = os.path.join(tempfile.gettempdir(), f"zuq_stop_{st.session_state['session_uid']}.flag")
+        ckpt_existente = carregar_checkpoint(st.session_state['session_uid'])
+        idx_ckpt = int(ckpt_existente.get("proximo_idx", 0)) if ckpt_existente else 0
+        total_ckpt = len(df_para_processar) if df_para_processar is not None else 0
+        pode_retomar = bool(ckpt_existente and 0 < idx_ckpt < total_ckpt)
 
         btn_checkup_km = st.button(
             "🩺 Rodar Somente Pré-Análise de Hodômetro (Sem Entradas)",
@@ -1945,7 +2025,7 @@ if verificar_senha():
 
         col_b1, col_b2 = st.columns([3, 1])
         btn_iniciar = col_b1.button(
-            "🧪 Simular (Pré-Análise + Conciliação)" if simular else "🚀 Iniciar (Pré-Análise Hodômetro + Entrada Direta)",
+            "🧪 Simular do Zero (Pré-Análise + Conciliação)" if simular else "🚀 Iniciar do Zero (Pré-Análise Hodômetro + Entrada Direta)",
             **STRETCH
         )
         btn_parar = col_b2.button(
@@ -1953,6 +2033,27 @@ if verificar_senha():
             help="Interrompe o lote atual com segurança e salva o progresso parcial",
             **STRETCH
         )
+
+        btn_retomar = False
+        btn_limpar_ckpt = False
+        if pode_retomar:
+            st.info(f"💾 Progresso salvo no checkpoint: **{idx_ckpt}/{total_ckpt}** registros concluídos.")
+            c_ret1, c_ret2 = st.columns([3, 1])
+            btn_retomar = c_ret1.button(
+                f"♻️ Retomar do Registro {idx_ckpt + 1}/{total_ckpt}",
+                **STRETCH
+            )
+            btn_limpar_ckpt = c_ret2.button(
+                "🗑️ Zerar",
+                help="Apaga o checkpoint salvo para recomeçar do registro 1",
+                **STRETCH
+            )
+
+        if btn_limpar_ckpt:
+            limpar_checkpoint(st.session_state['session_uid'])
+            st.session_state["kpis"] = None
+            st.session_state["resultado"] = None
+            st.rerun()
 
         if btn_parar:
             try:
@@ -1963,13 +2064,13 @@ if verificar_senha():
                 pass
 
         _res = st.session_state.get("resultado")
-        if _res and not _res.get("parcial") and not btn_iniciar:
+        if _res and not _res.get("parcial") and not (btn_iniciar or btn_retomar):
             progress_bar = st.progress(1.0, text="Concluído")
         else:
             progress_bar = st.progress(0, text="Aguardando disparo...")
 
         log_container = st.container(height=185, border=True)
-        if not btn_iniciar and not btn_checkup_km and st.session_state.get("log_hist"):
+        if not (btn_iniciar or btn_retomar or btn_checkup_km) and st.session_state.get("log_hist"):
             log_container.markdown("\n\n".join(msg for _, msg in st.session_state["log_hist"][-35:]))
 
         if btn_checkup_km:
@@ -1985,7 +2086,7 @@ if verificar_senha():
                 )
                 st.session_state["checkup_km_df"] = df_chk
 
-        if btn_iniciar:
+        if btn_iniciar or btn_retomar:
             if os.path.exists(stop_flag_path):
                 try:
                     os.remove(stop_flag_path)
@@ -1996,12 +2097,17 @@ if verificar_senha():
             elif not senha_zuq:
                 st.error("Informe a senha do ZUQ nas configurações acima.")
             else:
-                st.session_state["log_hist"] = []
+                modo_retomar = bool(btn_retomar and pode_retomar)
+                if not modo_retomar:
+                    limpar_checkpoint(st.session_state['session_uid'])
+                    st.session_state["log_hist"] = []
                 log = LogPersistente(log_container, st.session_state["log_hist"])
                 df_resultado, tempo_total = lancar_no_zuq(
                     df_para_processar, url_zuq, usuario_zuq, senha_zuq,
                     fornecedor_zuq, log, progress_bar, ui, pular_criticos, simular,
-                    stop_flag_path=stop_flag_path
+                    stop_flag_path=stop_flag_path,
+                    retomar=modo_retomar,
+                    session_uid=st.session_state['session_uid']
                 )
                 interrompido = os.path.exists(stop_flag_path)
                 if interrompido:
@@ -2009,10 +2115,13 @@ if verificar_senha():
                         os.remove(stop_flag_path)
                     except Exception:
                         pass
+                pendentes_restantes = int((df_resultado['status_lancamento'] == 'Pendente').sum()) if df_resultado is not None else 0
                 st.session_state["resultado"] = {
                     "df": df_resultado, "tempo": tempo_total,
-                    "simulacao": simular, "parcial": interrompido
+                    "simulacao": simular, "parcial": interrompido or (pendentes_restantes > 0)
                 }
+                if pendentes_restantes == 0 and not interrompido:
+                    limpar_checkpoint(st.session_state['session_uid'])
 
     df_chk_vis = st.session_state.get("checkup_km_df")
     if df_chk_vis is not None and not df_chk_vis.empty:
