@@ -49,6 +49,9 @@ XP_KM = "//label[contains(text(),'Odometro') or contains(text(),'Hodômetro')]/f
 XP_VEICULO = "//label[contains(text(),'Veículo')]/following::div[contains(@class,'selectize-input')][1]"
 XP_FORNECEDOR = "//label[contains(text(),'Fornecedor')]/following::div[contains(@class,'selectize-input')][1]"
 XP_DOC = "//label[contains(text(),'Documento fiscal')]/following::input[1]"
+XP_MENU_GERENCIAR = "//*[self::a or self::button][contains(normalize-space(), 'Gerenciar')]"
+XP_ITEM_MANUTENCOES = "//li[@id='menu-tire']//a[1]"
+XP_LINK_HODOMETRO = "//a[contains(@href, '#/odometer') or contains(normalize-space(), 'Hodômetro')]"
 
 # Atualiza DOM + escopo AngularJS (ng-model) e dispara blur
 JS_SET_ANGULAR = """
@@ -792,18 +795,81 @@ def _fazer_login_zuq(driver, wait, URL_ZUQ, USUARIO, SENHA, log_container):
     executar_com_retry(acao_login, max_tentativas=3, log_container=log_container)
 
 
+def _clicar_fora_e_aguardar_confirmar(driver, input_modal):
+    """Clica fora do dropdown/campo no modal para fechar a lista e aguardar o botão azul Confirmar."""
+    clicou_fora = False
+    for xp_fora in [
+        "//h5[contains(.,'Filtrar os veículos')]",
+        "//label[contains(.,'Placas')]",
+        "//*[contains(@class,'modal-header')]"
+    ]:
+        for el in driver.find_elements(By.XPATH, xp_fora):
+            try:
+                if el.is_displayed():
+                    driver.execute_script("arguments[0].scrollIntoView({block:'center'});", el)
+                    el.click()
+                    clicou_fora = True
+                    break
+            except Exception:
+                pass
+        if clicou_fora:
+            break
+
+    if not clicou_fora:
+        try:
+            driver.execute_script(
+                "var m = document.querySelector('.modal-content, .modal-dialog, .modal');"
+                "if (m) m.dispatchEvent(new MouseEvent('click', {bubbles: true}));"
+            )
+        except Exception:
+            pass
+
+    try:
+        input_modal.send_keys(Keys.ESCAPE)
+    except Exception:
+        pass
+
+    btn_confirmar = None
+    limite = time.time() + 3.5
+    while time.time() < limite:
+        candidatos_btn = driver.find_elements(
+            By.XPATH,
+            "//button[contains(@class,'btn-primary') and (contains(.,'Confirmar') or contains(.,'confirmar'))]"
+        )
+        for b in candidatos_btn:
+            try:
+                if b.is_displayed() and b.is_enabled():
+                    btn_confirmar = b
+                    break
+            except Exception:
+                pass
+        if btn_confirmar is not None:
+            break
+        time.sleep(0.12)
+
+    return btn_confirmar
+
+
 def selecionar_placa_no_filtro_zuq(driver, wait, placa, log_container):
     """
-    Abre o modal de veículos, filtra pela placa (com fallback de 1 dígito divergente)
-    e confirma. Retorna (encontrada: bool, placa_real: str).
+    Abre o modal de veículos, seleciona 'Placa', digita a placa, clica fora para fechar
+    a lista e aguarda o botão azul Confirmar aparecer/habilitar para clicar e carregar a tabela.
+    Retorna (encontrada: bool, placa_real: str).
     """
-    wait.until(EC.element_to_be_clickable((By.ID, "btn-allvehicles"))).click()
+    btn_filtro = wait.until(EC.element_to_be_clickable(
+        (By.XPATH, "//*[@id='btn-allvehicles'] | //button[contains(.,'Todos os veículos') or contains(.,'veículo(s)')]")
+    ))
+    btn_filtro.click()
 
-    select_filtro = wait.until(EC.presence_of_all_elements_located((By.XPATH, "//select[@ng-model='filter.type']")))
+    select_filtro = wait.until(EC.presence_of_all_elements_located(
+        (By.XPATH, "//select[@ng-model='filter.type'] | //*[contains(.,'Filtrar os veículos por')]/following::select[1]")
+    ))
     if select_filtro:
         Select(select_filtro[0]).select_by_visible_text("Placa")
 
-    input_modal = wait.until(EC.element_to_be_clickable((By.XPATH, "//div[contains(@class,'selectize-input')]//input")))
+    input_modal = wait.until(EC.element_to_be_clickable(
+        (By.XPATH, "//div[contains(@class,'selectize-input')]//input | //input[contains(@placeholder,'veículos')]")
+    ))
     input_modal.click()
 
     for item in driver.find_elements(By.XPATH, "//div[contains(@class,'selectize-input')]//div[contains(@class,'item')]"):
@@ -816,12 +882,13 @@ def selecionar_placa_no_filtro_zuq(driver, wait, placa, log_container):
     input_modal.send_keys(Keys.BACKSPACE)
     digitar_selectize(input_modal, placa)
 
-    xp_opc_f = f"//div[contains(@class,'selectize-dropdown-content')]//div[contains(.,'{placa}')]"
+    xp_opc_f = f"//div[contains(@class,'selectize-dropdown-content') or contains(@class,'dropdown-menu')]//*[contains(.,'{placa}')]"
     try:
-        WebDriverWait(driver, 2.2).until(EC.presence_of_element_located((By.XPATH, xp_opc_f)))
+        WebDriverWait(driver, 2.5).until(EC.presence_of_element_located((By.XPATH, xp_opc_f)))
     except TimeoutException:
         pass
-    opcoes = driver.find_elements(By.XPATH, xp_opc_f)
+    time.sleep(0.25)
+    opcoes = [e for e in driver.find_elements(By.XPATH, xp_opc_f) if e.is_displayed()]
     placa_real = placa
 
     if not opcoes and len(placa) == 7:
@@ -829,13 +896,16 @@ def selecionar_placa_no_filtro_zuq(driver, wait, placa, log_container):
         input_modal.send_keys(Keys.CONTROL + "a")
         input_modal.send_keys(Keys.BACKSPACE)
         digitar_selectize(input_modal, sufixo)
-        xp_opc_suf = f"//div[contains(@class,'selectize-dropdown-content')]//div[contains(.,'{sufixo}')]"
+        xp_opc_suf = f"//div[contains(@class,'selectize-dropdown-content') or contains(@class,'dropdown-menu')]//*[contains(.,'{sufixo}')]"
         try:
-            WebDriverWait(driver, 2.0).until(EC.presence_of_element_located((By.XPATH, xp_opc_suf)))
+            WebDriverWait(driver, 2.5).until(EC.presence_of_element_located((By.XPATH, xp_opc_suf)))
         except TimeoutException:
             pass
+        time.sleep(0.25)
         candidatos_zuq = []
         for el_op in driver.find_elements(By.XPATH, xp_opc_suf):
+            if not el_op.is_displayed():
+                continue
             m_p_zuq = re.search(r'([A-Z]{3}[0-9][A-Z0-9][0-9]{2})', el_op.text.upper().replace('-', ''))
             if m_p_zuq:
                 p_cand = m_p_zuq.group(1)
@@ -855,14 +925,30 @@ def selecionar_placa_no_filtro_zuq(driver, wait, placa, log_container):
         fechar_alerta_se_existir(driver, log_container)
         return False, placa
 
-    opcoes[0].click()
     try:
-        driver.find_element(By.XPATH, "//h5[contains(.,'Filtrar os veículos')]").click()
+        opcoes[0].click()
     except Exception:
-        input_modal.send_keys(Keys.ESCAPE)
+        driver.execute_script("arguments[0].click();", opcoes[0])
 
-    wait.until(EC.element_to_be_clickable((By.XPATH, "//button[contains(@class,'btn-primary') and contains(.,'Confirmar')]"))).click()
-    aguardar_tabela_estabilizar(driver, timeout=3.0)
+    btn_confirmar = _clicar_fora_e_aguardar_confirmar(driver, input_modal)
+    if btn_confirmar is not None:
+        try:
+            btn_confirmar.click()
+        except Exception:
+            driver.execute_script("arguments[0].click();", btn_confirmar)
+    else:
+        wait.until(EC.element_to_be_clickable(
+            (By.XPATH, "//button[contains(@class,'btn-primary') and contains(.,'Confirmar')]")
+        )).click()
+
+    aguardar_tabela_estabilizar(driver, timeout=3.5)
+    try:
+        WebDriverWait(driver, 2.5).until(
+            lambda d: len(d.find_elements(By.XPATH, "//table//tbody//tr")) > 0
+            or len(d.find_elements(By.XPATH, "//*[contains(.,'Nenhum registro') or contains(.,'nenhum registro') or contains(.,'Sem registros')]")) > 0
+        )
+    except TimeoutException:
+        pass
     fechar_alerta_se_existir(driver, log_container)
     return True, placa_real
 
@@ -1215,6 +1301,57 @@ def _ler_leituras_odometro_zuq(driver, data_corte_min=None):
     return leituras
 
 
+def ir_para_odometros_zuq(driver, wait, base_url, log_container=None):
+    """
+    Navega para a tela de Odômetros usando o mesmo ritmo e esperas estáveis da entrada
+    de Abastecimentos (menu lateral / Gerenciar -> Manutenções, com fallback direto para #/odometer).
+    """
+    alvo_url = f"{base_url.rstrip('/')}/secure/manager/maintenance/#/odometer"
+    if "#/odometer" in driver.current_url:
+        aguardar_tabela_estabilizar(driver, timeout=3.0)
+        return
+
+    # 1. Tenta pelo menu lateral se já estiver no módulo de manutenção
+    links_odo = driver.find_elements(By.XPATH, XP_LINK_HODOMETRO)
+    for el in links_odo:
+        try:
+            if el.is_displayed():
+                el.click()
+                WebDriverWait(driver, 4.0).until(lambda d: "#/odometer" in d.current_url)
+                aguardar_tabela_estabilizar(driver, timeout=3.0)
+                if "#/odometer" in driver.current_url:
+                    return
+        except Exception:
+            pass
+
+    # 2. Tenta pelo menu superior "Gerenciar" -> "2020 - Manutenções" (li#menu-tire)
+    try:
+        menus_ger = [e for e in driver.find_elements(By.XPATH, XP_MENU_GERENCIAR) if e.is_displayed()]
+        if menus_ger:
+            menus_ger[0].click()
+            item_manut = wait.until(EC.element_to_be_clickable((By.XPATH, XP_ITEM_MANUTENCOES)))
+            item_manut.click()
+            aguardar_tabela_estabilizar(driver, timeout=3.0)
+
+            links_odo = driver.find_elements(By.XPATH, XP_LINK_HODOMETRO)
+            for el in links_odo:
+                try:
+                    if el.is_displayed():
+                        el.click()
+                        WebDriverWait(driver, 4.0).until(lambda d: "#/odometer" in d.current_url)
+                        aguardar_tabela_estabilizar(driver, timeout=3.0)
+                        break
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+    # 3. Fallback direto pela URL caso o menu esteja oculto/responsivo ou demore
+    if "#/odometer" not in driver.current_url:
+        navegar_com_timeout_seguro(driver, alvo_url, timeout=12, log_container=log_container)
+        aguardar_tabela_estabilizar(driver, timeout=3.0)
+
+
 def executar_checkup_km_zuq(df, URL_ZUQ, USUARIO, SENHA, log_container, progress_bar,
                             driver_externo=None, wait_externo=None):
     """
@@ -1240,8 +1377,7 @@ def executar_checkup_km_zuq(df, URL_ZUQ, USUARIO, SENHA, log_container, progress
             log_container.info("🩺 Fase 1/2 — Varredura do histórico na aba Hodômetro antes das entradas...")
 
         base_url = URL_ZUQ.rsplit('/secure', 1)[0] if '/secure' in URL_ZUQ else URL_ZUQ.rstrip('/')
-        navegar_com_timeout_seguro(driver, f"{base_url}/secure/manager/maintenance/#/odometer", timeout=12, log_container=log_container)
-        aguardar_tabela_estabilizar(driver, timeout=2.5)
+        ir_para_odometros_zuq(driver, wait, base_url, log_container=log_container)
 
         placas_unicas = list(dict.fromkeys(
             re.sub(r'[^A-Z0-9]', '', str(p).upper()) for p in df_ord['placa'] if str(p).strip()
