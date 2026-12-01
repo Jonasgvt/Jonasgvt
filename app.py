@@ -741,6 +741,11 @@ def criar_driver():
         "--no-sandbox",
         "--disable-dev-shm-usage",
         "--disable-gpu",
+        "--disable-extensions",
+        "--disable-background-networking",
+        "--disable-default-apps",
+        "--no-first-run",
+        "--remote-debugging-port=0",
         "--window-size=1920,1080",
         "--blink-settings=imagesEnabled=false",
     ):
@@ -1231,33 +1236,41 @@ def _parse_data_hora_zuq(texto_dt):
 
 
 def _extrair_km_linha_odometro(texto_linha):
-    """Extrai o valor completo de quilometragem antes de 'km' (ex.: '23.082 km' -> 23082)."""
+    """Extrai o valor completo de quilometragem da linha do Hodômetro."""
     if not texto_linha:
         return 0
     txt_norm = re.sub(r'\s+', ' ', str(texto_linha)).strip()
     m = re.search(r'(?<![\d\.,])(\d{1,3}(?:[\.\s]\d{3})+|\d+)\s*km\b', txt_norm, flags=re.IGNORECASE)
-    if not m:
-        return 0
-    digitos = re.sub(r'\D', '', m.group(1))
-    return int(digitos) if digitos else 0
+    if m:
+        digitos = re.sub(r'\D', '', m.group(1))
+        val = int(digitos) if digitos else 0
+        if 0 < val <= KM_MAX_PLAUSIVEL:
+            return val
+    # Fallback: procura número formatado com milhar ou inteiro plausível de odômetro fora de datas/horas
+    sem_dt = re.sub(r'\b\d{1,2}/\d{1,2}/\d{2,4}\b|\b\d{1,2}:\d{2}(?::\d{2})?\b', ' ', txt_norm)
+    for m_num in re.finditer(r'(?<![\d\.,])(\d{1,3}(?:\.\d{3})+|\d{3,6})(?![\d,\.])', sem_dt):
+        digitos = re.sub(r'\D', '', m_num.group(1))
+        val = int(digitos) if digitos else 0
+        if 100 <= val <= KM_MAX_PLAUSIVEL:
+            return val
+    return 0
 
 
 def _ler_leituras_odometro_zuq(driver, data_corte_min=None):
     """
-    Lê o histórico na aba Hodômetro (#/odometer), interrompendo a paginação assim que
-    atingir datas anteriores ao período do lote (data_corte_min).
+    Lê o histórico na aba Hodômetro (#/odometer) sem descartar linhas por ordem
+    cronológica da tabela (já que o ZUQ pode ordenar ascendente ou descendente).
     """
     leituras = []
     vistas = set()
     pagina = 1
     while True:
         novas_na_pag = 0
-        atingiu_corte = False
         for tr in driver.find_elements(By.XPATH, "//table//tbody//tr"):
             tds = [td.text.strip() for td in tr.find_elements(By.TAG_NAME, "td")]
-            if len(tds) < 4:
+            if not tds:
                 continue
-            origem_txt = f"{tds[0]} {tds[1]}".strip()
+            origem_txt = " ".join(tds[:2]).strip()
             linha_completa = " | ".join(tds)
             km_tr = _extrair_km_linha_odometro(linha_completa)
 
@@ -1277,11 +1290,6 @@ def _ler_leituras_odometro_zuq(driver, data_corte_min=None):
                     vistas.add(chave)
                     leituras.append((dt_obj, dt_raw, km_tr, origem_txt))
                     novas_na_pag += 1
-                if data_corte_min is not None and dt_obj < data_corte_min:
-                    atingiu_corte = True
-
-        if atingiu_corte:
-            break
 
         prox_btns = driver.find_elements(
             By.XPATH,
@@ -1412,7 +1420,15 @@ def executar_checkup_km_zuq(df, URL_ZUQ, USUARIO, SENHA, log_container, progress
                 log_container.info(f"✅ {placa_real}: {len(leituras)} leitura(s) analisadas no Hodômetro.")
             except Exception as e_p:
                 try:
-                    driver.find_element(By.XPATH, "//button[contains(.,'Cancelar')]").click()
+                    for b_canc in driver.find_elements(By.XPATH, "//button[contains(.,'Cancelar')]"):
+                        if b_canc.is_displayed():
+                            b_canc.click()
+                            break
+                    driver.execute_script(
+                        "document.querySelectorAll('.modal-backdrop, .modal').forEach(function(m){"
+                        "m.classList.remove('in', 'show'); m.style.display='none';});"
+                        "document.body.classList.remove('modal-open');"
+                    )
                 except Exception:
                     pass
                 cache_odo_placa[placa] = {"existe": True, "placa_real": placa, "leituras": []}
@@ -1643,6 +1659,7 @@ def lancar_no_zuq(df, URL_ZUQ, USUARIO, SENHA, FORNECEDOR, log_container, progre
             t_ini = time.time()
 
             try:
+                _ = driver.current_url
                 feitos_sessao = max(0, idx - start_idx)
                 if feitos_sessao > 0:
                     eta = (time.time() - t0) / feitos_sessao * (total_registros - idx)
