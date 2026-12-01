@@ -412,11 +412,9 @@ def _extrair_unico_arquivo(uploaded_file):
             for page in reader.pages:
                 texto_pag = page.extract_text()
                 if texto_pag:
-                    lines.extend(texto_pag.split('
-'))
+                    lines.extend(texto_pag.splitlines())
         else:
-            lines = file_bytes.decode('latin1', errors='ignore').split('
-')
+            lines = file_bytes.decode('latin1', errors='ignore').splitlines()
     except Exception as e:
         st.error(f"❌ Erro ao ler o arquivo {nome_orig}: {e}")
         return pd.DataFrame(), ""
@@ -453,7 +451,7 @@ def _extrair_unico_arquivo(uploaded_file):
                 antes_placa = antes_placa[m_hora.end():]
             elif m_data:
                 antes_placa = antes_placa[m_data.end():]
-            cupons = re.findall(r'(\d{5,7})', antes_placa)
+            cupons = re.findall(r'\b(\d{5,7})\b', antes_placa)
             cupom = cupons[0] if cupons else "0"
 
             j = i + 1
@@ -484,14 +482,14 @@ def _extrair_unico_arquivo(uploaded_file):
                         vlr_unit = nums_validos[0]
 
                     depois_placa = line[m_placa.end():]
-                    depois_sem_dep = re.sub(r'CARRO\s+\d+', ' ', depois_placa, flags=re.IGNORECASE)
+                    depois_sem_dep = re.sub(r'\bCARRO\s+\d+\b', ' ', depois_placa, flags=re.IGNORECASE)
 
                     km = ""
                     m_km_ponto = re.search(r'(?<!\d)(\d{1,3}(?:\.\d{3})+)', depois_sem_dep)
                     if m_km_ponto:
                         km = m_km_ponto.group(1).replace('.', '')
                     else:
-                        m_colado = re.search(r'(?<!\d)(\d+,\d{2})', depois_sem_dep)
+                        m_colado = re.search(r'(?<!\d)(\d+,\d{2})\b', depois_sem_dep)
                         if m_colado:
                             bloco_antes_virgula = m_colado.group(1).split(',')[0]
                             qtd_num = limpa_numero(quantidade)
@@ -1019,7 +1017,8 @@ def conciliar_ou_criar_registro(driver, wait, base_url, placa, data, km, litros,
 
         tds_texto = [td.text.strip() for td in linha_encontrada.find_elements(By.TAG_NAME, "td")]
         tem_zerado = any(t in ("0,00", "0.00") for t in tds_texto)
-        precisa_editar = (target_km and not k_ok) or (target_preco > 0 and not p_ok)             or (target_litros > 0 and not l_ok) or tem_zerado
+        precisa_editar = (target_km and not k_ok) or (target_preco > 0 and not p_ok) \
+            or (target_litros > 0 and not l_ok) or tem_zerado
 
         if not precisa_editar:
             log_container.info("✅ Registro no ZUQ já está 100% correto.")
@@ -1028,7 +1027,7 @@ def conciliar_ou_criar_registro(driver, wait, base_url, placa, data, km, litros,
         zuq_km_atual = ""
         zuq_vals_dec = []
         for t_cel in tds_texto:
-            if re.search(r'km', t_cel, flags=re.IGNORECASE) or (t_cel.replace('.', '').isdigit() and len(t_cel.replace('.', '')) >= 4):
+            if re.search(r'\bkm\b', t_cel, flags=re.IGNORECASE) or (t_cel.replace('.', '').isdigit() and len(t_cel.replace('.', '')) >= 4):
                 zuq_km_atual = re.sub(r'\D', '', t_cel)
             if ',' in t_cel or '.' in t_cel:
                 v_cel = limpa_numero(t_cel)
@@ -1114,9 +1113,7 @@ class LogPersistente:
             self._placeholder.empty()
             return
         visiveis = self._linhas[-35:]
-        self._placeholder.markdown("
-
-".join(visiveis))
+        self._placeholder.markdown("\n\n".join(visiveis))
         self.h[:] = [("item", x) for x in self._linhas]
 
     def _reg(self, msg):
@@ -1152,7 +1149,7 @@ def _extrair_km_linha_odometro(texto_linha):
     if not texto_linha:
         return 0
     txt_norm = re.sub(r'\s+', ' ', str(texto_linha)).strip()
-    m = re.search(r'(?<![\d\.,])(\d{1,3}(?:[\.\s]\d{3})+|\d+)\s*km', txt_norm, flags=re.IGNORECASE)
+    m = re.search(r'(?<![\d\.,])(\d{1,3}(?:[\.\s]\d{3})+|\d+)\s*km\b', txt_norm, flags=re.IGNORECASE)
     if not m:
         return 0
     digitos = re.sub(r'\D', '', m.group(1))
@@ -1972,8 +1969,7 @@ if verificar_senha():
                     _sem_km = _df0[_df0['km'].astype(str).str.strip() == ""]
                     if not _sem_km.empty:
                         with st.expander(f"🔎 {len(_sem_km)} linhas sem KM: texto bruto lido do PDF"):
-                            st.code("
-".join(_sem_km['linha_bruta'].astype(str).head(15)), language=None)
+                            st.code("\n".join(_sem_km['linha_bruta'].astype(str).head(15)), language=None)
 
                 with st.form("form_edicao_dados", border=False):
                     df_editado = st.data_editor(
@@ -2091,9 +2087,7 @@ if verificar_senha():
 
         log_container = st.container(height=185, border=True)
         if not (btn_iniciar or btn_retomar or btn_checkup_km) and st.session_state.get("log_hist"):
-            log_container.markdown("
-
-".join(msg for _, msg in st.session_state["log_hist"][-35:]))
+            log_container.markdown("\n\n".join(msg for _, msg in st.session_state["log_hist"][-35:]))
 
         if btn_checkup_km:
             if df_para_processar is None or df_para_processar.empty:
