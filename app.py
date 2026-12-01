@@ -33,6 +33,7 @@ LITROS_MAX = 600.0                    # volume atípico por abastecimento
 KM_MAX_PLAUSIVEL = 1_500_000          # acima disto indica provável dígito extra no posto
 TOL_TOTAL = 0.02                      # tolerância litros x preço vs total (2%)
 MAX_TENTATIVAS_LOGIN = 5
+MAX_AUTO_RETOMADAS = 5
 BLOQUEIO_SEGUNDOS = 60
 STATUS_SUCESSO = [
     'Já correto', 'Atualizado', 'Criado Novo',
@@ -411,9 +412,11 @@ def _extrair_unico_arquivo(uploaded_file):
             for page in reader.pages:
                 texto_pag = page.extract_text()
                 if texto_pag:
-                    lines.extend(texto_pag.split('\n'))
+                    lines.extend(texto_pag.split('
+'))
         else:
-            lines = file_bytes.decode('latin1', errors='ignore').split('\n')
+            lines = file_bytes.decode('latin1', errors='ignore').split('
+')
     except Exception as e:
         st.error(f"❌ Erro ao ler o arquivo {nome_orig}: {e}")
         return pd.DataFrame(), ""
@@ -450,7 +453,7 @@ def _extrair_unico_arquivo(uploaded_file):
                 antes_placa = antes_placa[m_hora.end():]
             elif m_data:
                 antes_placa = antes_placa[m_data.end():]
-            cupons = re.findall(r'\b(\d{5,7})\b', antes_placa)
+            cupons = re.findall(r'(\d{5,7})', antes_placa)
             cupom = cupons[0] if cupons else "0"
 
             j = i + 1
@@ -481,14 +484,14 @@ def _extrair_unico_arquivo(uploaded_file):
                         vlr_unit = nums_validos[0]
 
                     depois_placa = line[m_placa.end():]
-                    depois_sem_dep = re.sub(r'\bCARRO\s+\d+\b', ' ', depois_placa, flags=re.IGNORECASE)
+                    depois_sem_dep = re.sub(r'CARRO\s+\d+', ' ', depois_placa, flags=re.IGNORECASE)
 
                     km = ""
                     m_km_ponto = re.search(r'(?<!\d)(\d{1,3}(?:\.\d{3})+)', depois_sem_dep)
                     if m_km_ponto:
                         km = m_km_ponto.group(1).replace('.', '')
                     else:
-                        m_colado = re.search(r'(?<!\d)(\d+,\d{2})\b', depois_sem_dep)
+                        m_colado = re.search(r'(?<!\d)(\d+,\d{2})', depois_sem_dep)
                         if m_colado:
                             bloco_antes_virgula = m_colado.group(1).split(',')[0]
                             qtd_num = limpa_numero(quantidade)
@@ -770,6 +773,27 @@ def aguardar_tabela_estabilizar(driver, timeout=3.0):
         time.sleep(0.15)
 
 
+def _fazer_login_zuq(driver, wait, URL_ZUQ, USUARIO, SENHA, log_container):
+    def acao_login():
+        navegar_com_timeout_seguro(driver, URL_ZUQ, timeout=12, log_container=log_container)
+        campo_usuario = wait.until(EC.element_to_be_clickable((By.ID, "j_username")))
+        campo_usuario.clear()
+        campo_usuario.send_keys(USUARIO)
+        try:
+            campo_senha = driver.find_element(By.NAME, "password")
+        except NoSuchElementException:
+            campo_senha = driver.find_element(By.XPATH, "//input[@type='password']")
+        campo_senha.clear()
+        campo_senha.send_keys(SENHA)
+        try:
+            driver.find_element(By.XPATH, "//button[contains(text(), 'Entrar')]").click()
+        except NoSuchElementException:
+            campo_senha.send_keys(Keys.ENTER)
+        wait.until(lambda d: "login" not in d.current_url.lower() and len(d.find_elements(By.ID, "j_username")) == 0)
+
+    executar_com_retry(acao_login, max_tentativas=3, log_container=log_container)
+
+
 def selecionar_placa_no_filtro_zuq(driver, wait, placa, log_container):
     """
     Abre o modal de veículos, filtra pela placa (com fallback de 1 dígito divergente)
@@ -995,8 +1019,7 @@ def conciliar_ou_criar_registro(driver, wait, base_url, placa, data, km, litros,
 
         tds_texto = [td.text.strip() for td in linha_encontrada.find_elements(By.TAG_NAME, "td")]
         tem_zerado = any(t in ("0,00", "0.00") for t in tds_texto)
-        precisa_editar = (target_km and not k_ok) or (target_preco > 0 and not p_ok) \
-            or (target_litros > 0 and not l_ok) or tem_zerado
+        precisa_editar = (target_km and not k_ok) or (target_preco > 0 and not p_ok)             or (target_litros > 0 and not l_ok) or tem_zerado
 
         if not precisa_editar:
             log_container.info("✅ Registro no ZUQ já está 100% correto.")
@@ -1005,7 +1028,7 @@ def conciliar_ou_criar_registro(driver, wait, base_url, placa, data, km, litros,
         zuq_km_atual = ""
         zuq_vals_dec = []
         for t_cel in tds_texto:
-            if re.search(r'\bkm\b', t_cel, flags=re.IGNORECASE) or (t_cel.replace('.', '').isdigit() and len(t_cel.replace('.', '')) >= 4):
+            if re.search(r'km', t_cel, flags=re.IGNORECASE) or (t_cel.replace('.', '').isdigit() and len(t_cel.replace('.', '')) >= 4):
                 zuq_km_atual = re.sub(r'\D', '', t_cel)
             if ',' in t_cel or '.' in t_cel:
                 v_cel = limpa_numero(t_cel)
@@ -1091,7 +1114,9 @@ class LogPersistente:
             self._placeholder.empty()
             return
         visiveis = self._linhas[-35:]
-        self._placeholder.markdown("\n\n".join(visiveis))
+        self._placeholder.markdown("
+
+".join(visiveis))
         self.h[:] = [("item", x) for x in self._linhas]
 
     def _reg(self, msg):
@@ -1127,7 +1152,7 @@ def _extrair_km_linha_odometro(texto_linha):
     if not texto_linha:
         return 0
     txt_norm = re.sub(r'\s+', ' ', str(texto_linha)).strip()
-    m = re.search(r'(?<![\d\.,])(\d{1,3}(?:[\.\s]\d{3})+|\d+)\s*km\b', txt_norm, flags=re.IGNORECASE)
+    m = re.search(r'(?<![\d\.,])(\d{1,3}(?:[\.\s]\d{3})+|\d+)\s*km', txt_norm, flags=re.IGNORECASE)
     if not m:
         return 0
     digitos = re.sub(r'\D', '', m.group(1))
@@ -1212,25 +1237,7 @@ def executar_checkup_km_zuq(df, URL_ZUQ, USUARIO, SENHA, log_container, progress
     try:
         if fechar_driver_ao_final:
             log_container.info("🩺 Conectando ao ZUQ para pré-análise de Hodômetro...")
-
-            def acao_login():
-                navegar_com_timeout_seguro(driver, URL_ZUQ, timeout=12, log_container=log_container)
-                campo_usuario = wait.until(EC.element_to_be_clickable((By.ID, "j_username")))
-                campo_usuario.clear()
-                campo_usuario.send_keys(USUARIO)
-                try:
-                    campo_senha = driver.find_element(By.NAME, "password")
-                except NoSuchElementException:
-                    campo_senha = driver.find_element(By.XPATH, "//input[@type='password']")
-                campo_senha.clear()
-                campo_senha.send_keys(SENHA)
-                try:
-                    driver.find_element(By.XPATH, "//button[contains(text(), 'Entrar')]").click()
-                except NoSuchElementException:
-                    campo_senha.send_keys(Keys.ENTER)
-                wait.until(lambda d: "login" not in d.current_url.lower() and len(d.find_elements(By.ID, "j_username")) == 0)
-
-            executar_com_retry(acao_login, max_tentativas=3, log_container=log_container)
+            _fazer_login_zuq(driver, wait, URL_ZUQ, USUARIO, SENHA, log_container)
             log_container.info("🔐 Login efetuado. Iniciando varredura na aba Hodômetro...")
         else:
             log_container.info("🩺 Fase 1/2 — Varredura do histórico na aba Hodômetro antes das entradas...")
@@ -1375,7 +1382,7 @@ def executar_checkup_km_zuq(df, URL_ZUQ, USUARIO, SENHA, log_container, progress
 
 
 # ---------------------------------------------------------
-# AUTOMAÇÃO DE LANÇAMENTO E EDIÇÃO ZUQ (COM CHECKPOINT)
+# AUTOMAÇÃO DE LANÇAMENTO E EDIÇÃO ZUQ (COM AUTO-RETOMADA)
 # ---------------------------------------------------------
 def lancar_no_zuq(df, URL_ZUQ, USUARIO, SENHA, FORNECEDOR, log_container, progress_bar,
                   ui, pular_criticos=True, simular=False, stop_flag_path=None,
@@ -1460,28 +1467,12 @@ def lancar_no_zuq(df, URL_ZUQ, USUARIO, SENHA, FORNECEDOR, log_container, progre
     atualizar_kpis()
     driver = criar_driver()
     wait = WebDriverWait(driver, 15)
+    auto_retomadas = 0
+    concluido_sem_falha = False
 
     try:
         log_container.info("🌐 Conectando ao ZUQ...")
-
-        def acao_login():
-            navegar_com_timeout_seguro(driver, URL_ZUQ, timeout=12, log_container=log_container)
-            campo_usuario = wait.until(EC.element_to_be_clickable((By.ID, "j_username")))
-            campo_usuario.clear()
-            campo_usuario.send_keys(USUARIO)
-            try:
-                campo_senha = driver.find_element(By.NAME, "password")
-            except NoSuchElementException:
-                campo_senha = driver.find_element(By.XPATH, "//input[@type='password']")
-            campo_senha.clear()
-            campo_senha.send_keys(SENHA)
-            try:
-                driver.find_element(By.XPATH, "//button[contains(text(), 'Entrar')]").click()
-            except NoSuchElementException:
-                campo_senha.send_keys(Keys.ENTER)
-            wait.until(lambda d: "login" not in d.current_url.lower() and len(d.find_elements(By.ID, "j_username")) == 0)
-
-        executar_com_retry(acao_login, max_tentativas=3, log_container=log_container)
+        _fazer_login_zuq(driver, wait, URL_ZUQ, USUARIO, SENHA, log_container)
         log_container.info("🔐 Autenticação efetuada com sucesso.")
 
         # FASE 1: Pré-análise cronológica de Hodômetro (se ainda não foi carregada do checkpoint)
@@ -1504,10 +1495,9 @@ def lancar_no_zuq(df, URL_ZUQ, USUARIO, SENHA, FORNECEDOR, log_container, progre
 
         base_url = URL_ZUQ.rsplit('/secure', 1)[0] if '/secure' in URL_ZUQ else URL_ZUQ.rstrip('/')
         ultima_placa_filtrada = ""
+        idx = start_idx
 
-        for idx in range(start_idx, total_registros):
-            row = df.iloc[idx]
-
+        while idx < total_registros:
             if stop_flag_path and os.path.exists(stop_flag_path):
                 log_container.warning(f"🛑 Execução interrompida pelo utilizador no item {idx + 1}/{total_registros}! Checkpoint salvo.")
                 st.session_state["resultado"] = {
@@ -1516,249 +1506,276 @@ def lancar_no_zuq(df, URL_ZUQ, USUARIO, SENHA, FORNECEDOR, log_container, progre
                 }
                 break
 
+            row = df.iloc[idx]
             t_ini = time.time()
-            feitos_sessao = idx - start_idx
-            if feitos_sessao > 0:
-                eta = (time.time() - t0) / feitos_sessao * (total_registros - idx)
-                texto_prog = f"Processando {idx + 1} de {total_registros} · ETA ~{int(eta)}s"
-            else:
-                texto_prog = f"Processando {idx + 1} de {total_registros}"
-            progress_bar.progress((idx + 1) / total_registros, text=texto_prog)
-
-            placa_str = re.sub(r'[^A-Z0-9]', '', str(row['placa']).upper())
-            km_str = re.sub(r'\D', '', str(row['km'])) if pd.notna(row['km']) else ""
-            cupom_str = str(row['cupom']) if pd.notna(row.get('cupom')) else "0"
-            hora_str = str(row['hora']) if pd.notna(row.get('hora')) else "08:00:00"
-            data_str = str(row['data']).strip()
-            litros_str = str(row['quantidade'])
-            preco_str = str(row['valor_unitario'])
-
-            chave_chk = f"{placa_str}|{data_str}|{hora_str}|{cupom_str}"
-            diag_odo = mapa_diag_km.get(chave_chk, "")
-            df_relatorio.at[idx, 'diagnostico_hodometro'] = diag_odo
-            if diag_odo.startswith("❌"):
-                log_container.warning(f"🩺 Pré-análise Hodômetro ({placa_str}): {diag_odo} — KM será omitido na entrada para não gerar erro no ZUQ.")
-                km_str = ""
-
-            log_container.write(f"📌 **[{idx + 1}/{total_registros}] Placa {placa_str}** | Data: {data_str} | Vol: {litros_str}L | Preço/L: R$ {preco_str} | KM: {km_str or 'N/A'}")
-            fechar_alerta_se_existir(driver, log_container)
-
-            if pular_criticos and "❌" in str(row.get('alertas_auditoria', '')):
-                log_container.warning(f"⏭️ Ignorado por erro crítico de auditoria: {row['alertas_auditoria']}")
-                registrar(idx, 'Ignorado', f"Auditoria: {row['alertas_auditoria']}", 'erros', t_ini)
-                continue
-
-            if placa_str in placas_inexistentes_zuq:
-                log_container.warning(f"⏭️ Placa {placa_str} já verificada como inexistente no ZUQ — pulando consulta repetida.")
-                registrar(idx, 'Ignorado', 'Placa não encontrada no ZUQ (cache)', 'erros', t_ini)
-                continue
-
-            placa_orig_pdf = placa_str
-            if placa_str in placas_mapeadas_zuq:
-                placa_str = placas_mapeadas_zuq[placa_str]
-                df_relatorio.at[idx, 'placa'] = placa_str
-
-            acao, obs, ultima_placa_filtrada = conciliar_ou_criar_registro(
-                driver, wait, base_url, placa_str, data_str, km_str, litros_str, preco_str,
-                ultima_placa_filtrada, log_container, simular
-            )
-            if acao == "NAO_ENCONTRADA":
-                placas_inexistentes_zuq.add(placa_orig_pdf)
-            elif ultima_placa_filtrada and ultima_placa_filtrada != placa_orig_pdf:
-                placas_mapeadas_zuq[placa_orig_pdf] = ultima_placa_filtrada
-                obs = f"{obs} (Placa corrigida: {placa_orig_pdf} -> {ultima_placa_filtrada})"
-                placa_str = ultima_placa_filtrada
-                df_relatorio.at[idx, 'placa'] = placa_str
-                if st.session_state.get("dados_df") is not None and "placa" in st.session_state["dados_df"].columns:
-                    mask_p = st.session_state["dados_df"]["placa"].astype(str).str.upper().str.replace("-", "", regex=False) == placa_orig_pdf
-                    st.session_state["dados_df"].loc[mask_p, "placa"] = ultima_placa_filtrada
-
-            if acao == "OK":
-                registrar(idx, 'Já correto', obs, 'ok', t_ini)
-                continue
-            if acao == "ATUALIZADO":
-                registrar(idx, 'Atualizado', obs, 'atualizados', t_ini)
-                continue
-            if acao == "SIM_ATUALIZAR":
-                registrar(idx, 'Simulação: atualizaria', obs, 'atualizados', t_ini)
-                continue
-            if acao == "NAO_ENCONTRADA":
-                registrar(idx, 'Ignorado', obs, 'erros', t_ini)
-                continue
-            if acao == "ERRO":
-                registrar(idx, 'Erro', obs, 'erros', t_ini)
-                continue
-
-            # ---------------- acao == "CRIAR" ----------------
-            if simular:
-                log_container.warning(f"🧪 [SIMULAÇÃO] {placa_str} seria criado no ZUQ.")
-                registrar(idx, 'Simulação: criaria', 'Simulação: criaria novo abastecimento', 'criados', t_ini)
-                continue
-            ultima_placa_filtrada = ""
-
-            def abrir_formulario():
-                navegar_com_timeout_seguro(driver, f"{base_url}/secure/manager/maintenance/#/fuel/new", timeout=10, log_container=log_container)
-                wait.until(EC.element_to_be_clickable((By.XPATH, XP_VEICULO)))
 
             try:
+                feitos_sessao = max(0, idx - start_idx)
+                if feitos_sessao > 0:
+                    eta = (time.time() - t0) / feitos_sessao * (total_registros - idx)
+                    texto_prog = f"Processando {idx + 1} de {total_registros} · ETA ~{int(eta)}s"
+                else:
+                    texto_prog = f"Processando {idx + 1} de {total_registros}"
+                progress_bar.progress((idx + 1) / total_registros, text=texto_prog)
+
+                placa_str = re.sub(r'[^A-Z0-9]', '', str(row['placa']).upper())
+                km_str = re.sub(r'\D', '', str(row['km'])) if pd.notna(row['km']) else ""
+                cupom_str = str(row['cupom']) if pd.notna(row.get('cupom')) else "0"
+                hora_str = str(row['hora']) if pd.notna(row.get('hora')) else "08:00:00"
+                data_str = str(row['data']).strip()
+                litros_str = str(row['quantidade'])
+                preco_str = str(row['valor_unitario'])
+
+                chave_chk = f"{placa_str}|{data_str}|{hora_str}|{cupom_str}"
+                diag_odo = mapa_diag_km.get(chave_chk, "")
+                df_relatorio.at[idx, 'diagnostico_hodometro'] = diag_odo
+                if diag_odo.startswith("❌"):
+                    log_container.warning(f"🩺 Pré-análise Hodômetro ({placa_str}): {diag_odo} — KM será omitido na entrada para não gerar erro no ZUQ.")
+                    km_str = ""
+
+                log_container.write(f"📌 **[{idx + 1}/{total_registros}] Placa {placa_str}** | Data: {data_str} | Vol: {litros_str}L | Preço/L: R$ {preco_str} | KM: {km_str or 'N/A'}")
+                fechar_alerta_se_existir(driver, log_container)
+
+                if pular_criticos and "❌" in str(row.get('alertas_auditoria', '')):
+                    log_container.warning(f"⏭️ Ignorado por erro crítico de auditoria: {row['alertas_auditoria']}")
+                    registrar(idx, 'Ignorado', f"Auditoria: {row['alertas_auditoria']}", 'erros', t_ini)
+                    idx += 1
+                    continue
+
+                if placa_str in placas_inexistentes_zuq:
+                    log_container.warning(f"⏭️ Placa {placa_str} já verificada como inexistente no ZUQ — pulando consulta repetida.")
+                    registrar(idx, 'Ignorado', 'Placa não encontrada no ZUQ (cache)', 'erros', t_ini)
+                    idx += 1
+                    continue
+
+                placa_orig_pdf = placa_str
+                if placa_str in placas_mapeadas_zuq:
+                    placa_str = placas_mapeadas_zuq[placa_str]
+                    df_relatorio.at[idx, 'placa'] = placa_str
+
+                acao, obs, ultima_placa_filtrada = conciliar_ou_criar_registro(
+                    driver, wait, base_url, placa_str, data_str, km_str, litros_str, preco_str,
+                    ultima_placa_filtrada, log_container, simular
+                )
+                if acao == "NAO_ENCONTRADA":
+                    placas_inexistentes_zuq.add(placa_orig_pdf)
+                elif ultima_placa_filtrada and ultima_placa_filtrada != placa_orig_pdf:
+                    placas_mapeadas_zuq[placa_orig_pdf] = ultima_placa_filtrada
+                    obs = f"{obs} (Placa corrigida: {placa_orig_pdf} -> {ultima_placa_filtrada})"
+                    placa_str = ultima_placa_filtrada
+                    df_relatorio.at[idx, 'placa'] = placa_str
+                    if st.session_state.get("dados_df") is not None and "placa" in st.session_state["dados_df"].columns:
+                        mask_p = st.session_state["dados_df"]["placa"].astype(str).str.upper().str.replace("-", "", regex=False) == placa_orig_pdf
+                        st.session_state["dados_df"].loc[mask_p, "placa"] = ultima_placa_filtrada
+
+                if acao == "OK":
+                    registrar(idx, 'Já correto', obs, 'ok', t_ini)
+                    idx += 1
+                    continue
+                if acao == "ATUALIZADO":
+                    registrar(idx, 'Atualizado', obs, 'atualizados', t_ini)
+                    idx += 1
+                    continue
+                if acao == "SIM_ATUALIZAR":
+                    registrar(idx, 'Simulação: atualizaria', obs, 'atualizados', t_ini)
+                    idx += 1
+                    continue
+                if acao == "NAO_ENCONTRADA":
+                    registrar(idx, 'Ignorado', obs, 'erros', t_ini)
+                    idx += 1
+                    continue
+                if acao == "ERRO":
+                    registrar(idx, 'Erro', obs, 'erros', t_ini)
+                    idx += 1
+                    continue
+
+                # ---------------- acao == "CRIAR" ----------------
+                if simular:
+                    log_container.warning(f"🧪 [SIMULAÇÃO] {placa_str} seria criado no ZUQ.")
+                    registrar(idx, 'Simulação: criaria', 'Simulação: criaria novo abastecimento', 'criados', t_ini)
+                    idx += 1
+                    continue
+                ultima_placa_filtrada = ""
+
+                def abrir_formulario():
+                    navegar_com_timeout_seguro(driver, f"{base_url}/secure/manager/maintenance/#/fuel/new", timeout=10, log_container=log_container)
+                    wait.until(EC.element_to_be_clickable((By.XPATH, XP_VEICULO)))
+
                 executar_com_retry(abrir_formulario, max_tentativas=3, log_container=log_container)
-            except Exception as e_nav:
-                log_container.error(f"❌ Falha no formulário: {e_nav}")
-                registrar(idx, 'Erro', f"Falha no formulário: {e_nav}", 'erros', t_ini)
-                continue
 
-            def selecionar_veiculo():
-                wait.until(EC.element_to_be_clickable((By.XPATH, XP_VEICULO))).click()
-                inp = wait.until(EC.element_to_be_clickable((By.XPATH, XP_VEICULO + "//input")))
-                inp.send_keys(Keys.CONTROL + "a")
-                inp.send_keys(Keys.BACKSPACE)
-                digitar_selectize(inp, placa_str)
-                xp_opc_v = f"//div[contains(@class,'selectize-dropdown')]//div[contains(.,'{placa_str}')]"
-                try:
-                    WebDriverWait(driver, 2.5).until(EC.presence_of_element_located((By.XPATH, xp_opc_v)))
-                except TimeoutException:
-                    pass
-                opcoes = driver.find_elements(By.XPATH, xp_opc_v)
-                if not opcoes:
-                    return False
-                opcoes[0].click()
-                return True
+                def selecionar_veiculo():
+                    wait.until(EC.element_to_be_clickable((By.XPATH, XP_VEICULO))).click()
+                    inp = wait.until(EC.element_to_be_clickable((By.XPATH, XP_VEICULO + "//input")))
+                    inp.send_keys(Keys.CONTROL + "a")
+                    inp.send_keys(Keys.BACKSPACE)
+                    digitar_selectize(inp, placa_str)
+                    xp_opc_v = f"//div[contains(@class,'selectize-dropdown')]//div[contains(.,'{placa_str}')]"
+                    try:
+                        WebDriverWait(driver, 2.5).until(EC.presence_of_element_located((By.XPATH, xp_opc_v)))
+                    except TimeoutException:
+                        pass
+                    opcoes = driver.find_elements(By.XPATH, xp_opc_v)
+                    if not opcoes:
+                        return False
+                    opcoes[0].click()
+                    return True
 
-            try:
                 if not executar_com_retry(selecionar_veiculo, max_tentativas=3, log_container=log_container):
                     log_container.warning(f"⚠️ Veículo {placa_str} não localizado no ZUQ.")
                     registrar(idx, 'Ignorado', 'Veículo não localizado', 'erros', t_ini)
+                    idx += 1
                     continue
-            except Exception as e_v:
-                log_container.error(f"Erro no veículo {placa_str}: {e_v}")
-                registrar(idx, 'Erro', f"Erro no veículo: {e_v}", 'erros', t_ini)
-                continue
 
-            try:
-                data_iso = datetime.strptime(data_str, "%d/%m/%Y").strftime("%Y-%m-%d")
-                set_angular(driver, driver.find_element(By.ID, "fuelDate"), data_iso)
-            except Exception:
-                pass
-
-            try:
-                campo_hora = driver.find_element(By.ID, "additionTime")
-                set_angular(driver, campo_hora, hora_str[:5] if len(hora_str) >= 5 else hora_str)
-            except Exception:
-                pass
-
-            for xp, val in ((XP_LITROS, litros_str), (None, preco_str)):
                 try:
-                    elem = driver.find_element(By.NAME, "price") if xp is None else driver.find_element(By.XPATH, xp)
-                    set_angular(driver, elem, val)
+                    data_iso = datetime.strptime(data_str, "%d/%m/%Y").strftime("%Y-%m-%d")
+                    set_angular(driver, driver.find_element(By.ID, "fuelDate"), data_iso)
                 except Exception:
                     pass
 
-            if km_str and km_str != "0":
                 try:
-                    set_angular(driver, driver.find_element(By.XPATH, XP_KM), km_str)
+                    campo_hora = driver.find_element(By.ID, "additionTime")
+                    set_angular(driver, campo_hora, hora_str[:5] if len(hora_str) >= 5 else hora_str)
                 except Exception:
                     pass
 
-            # Seleciona o combustível no <select ng-model="fuel.payable.id">
-            try:
-                prod_str = str(row.get('produto', 'DIESEL')).strip().upper()
-                if "S10" in prod_str or "S-10" in prod_str:
-                    prioridades = ["S-10 ADITIVADO", "S-10", "S10", "DIESEL"]
-                elif "DIESEL" in prod_str:
-                    prioridades = ["S-10", "S-10 ADITIVADO", "DIESEL"]
-                elif "GASOLINA" in prod_str and "ADITIV" in prod_str:
-                    prioridades = ["GASOLINA ADITIVADA", "GASOLINA C ADITIVADA", "GASOLINA COMUM", "GASOLINA"]
-                elif "GASOLINA" in prod_str:
-                    prioridades = ["GASOLINA COMUM", "GASOLINA C COMUM", "GASOLINA", "GASOLINA ADITIVADA"]
-                elif "ETANOL" in prod_str or "ALCOOL" in prod_str or "ÁLCOOL" in prod_str:
-                    prioridades = ["ETANOL", "ETANOL HIDRATADO", "ÁLCOOL", "ALCOOL"]
-                else:
-                    prioridades = [prod_str]
+                for xp, val in ((XP_LITROS, litros_str), (None, preco_str)):
+                    try:
+                        elem = driver.find_element(By.NAME, "price") if xp is None else driver.find_element(By.XPATH, xp)
+                        set_angular(driver, elem, val)
+                    except Exception:
+                        pass
 
-                sel_el = wait.until(EC.presence_of_element_located(
-                    (By.XPATH, "//select[@ng-model='fuel.payable.id'] | //label[contains(.,'Combustível')]/following::select[1]")
-                ))
-                WebDriverWait(driver, 2.5).until(
-                    lambda d: len(Select(sel_el).options) > 1 or sel_el.get_attribute("disabled") is not None
-                )
+                if km_str and km_str != "0":
+                    try:
+                        set_angular(driver, driver.find_element(By.XPATH, XP_KM), km_str)
+                    except Exception:
+                        pass
 
-                esta_desabilitado = sel_el.get_attribute("disabled") is not None or not sel_el.is_enabled()
-                sel_obj = Select(sel_el)
-                valor_atual = sel_el.get_attribute("value") or ""
+                # Seleciona o combustível no <select ng-model="fuel.payable.id">
+                try:
+                    prod_str = str(row.get('produto', 'DIESEL')).strip().upper()
+                    if "S10" in prod_str or "S-10" in prod_str:
+                        prioridades = ["S-10 ADITIVADO", "S-10", "S10", "DIESEL"]
+                    elif "DIESEL" in prod_str:
+                        prioridades = ["S-10", "S-10 ADITIVADO", "DIESEL"]
+                    elif "GASOLINA" in prod_str and "ADITIV" in prod_str:
+                        prioridades = ["GASOLINA ADITIVADA", "GASOLINA C ADITIVADA", "GASOLINA COMUM", "GASOLINA"]
+                    elif "GASOLINA" in prod_str:
+                        prioridades = ["GASOLINA COMUM", "GASOLINA C COMUM", "GASOLINA", "GASOLINA ADITIVADA"]
+                    elif "ETANOL" in prod_str or "ALCOOL" in prod_str or "ÁLCOOL" in prod_str:
+                        prioridades = ["ETANOL", "ETANOL HIDRATADO", "ÁLCOOL", "ALCOOL"]
+                    else:
+                        prioridades = [prod_str]
 
-                if esta_desabilitado:
-                    txt_atual = sel_obj.first_selected_option.text.strip() if sel_obj.options else ""
-                    log_container.info(f"🔒 Combustível fixo na configuração do veículo: {txt_atual or 'Automático'}")
-                elif not valor_atual or "?" in valor_atual:
-                    escolhido = None
-                    for alvo in prioridades:
-                        for opt in sel_obj.options:
-                            txt_opt = opt.text.strip().upper()
-                            if txt_opt == alvo or alvo in txt_opt:
-                                escolhido = opt.text
+                    sel_el = wait.until(EC.presence_of_element_located(
+                        (By.XPATH, "//select[@ng-model='fuel.payable.id'] | //label[contains(.,'Combustível')]/following::select[1]")
+                    ))
+                    WebDriverWait(driver, 2.5).until(
+                        lambda d: len(Select(sel_el).options) > 1 or sel_el.get_attribute("disabled") is not None
+                    )
+
+                    esta_desabilitado = sel_el.get_attribute("disabled") is not None or not sel_el.is_enabled()
+                    sel_obj = Select(sel_el)
+                    valor_atual = sel_el.get_attribute("value") or ""
+
+                    if esta_desabilitado:
+                        txt_atual = sel_obj.first_selected_option.text.strip() if sel_obj.options else ""
+                        log_container.info(f"🔒 Combustível fixo na configuração do veículo: {txt_atual or 'Automático'}")
+                    elif not valor_atual or "?" in valor_atual:
+                        escolhido = None
+                        for alvo in prioridades:
+                            for opt in sel_obj.options:
+                                txt_opt = opt.text.strip().upper()
+                                if txt_opt == alvo or alvo in txt_opt:
+                                    escolhido = opt.text
+                                    break
+                            if escolhido:
                                 break
+
+                        if not escolhido:
+                            for opt in sel_obj.options:
+                                val_o = opt.get_attribute("value") or ""
+                                if val_o and "?" not in val_o and opt.text.strip():
+                                    escolhido = opt.text
+                                    break
+
                         if escolhido:
-                            break
+                            sel_obj.select_by_visible_text(escolhido)
+                            driver.execute_script(
+                                "arguments[0].dispatchEvent(new Event('change', { bubbles: true }));"
+                                "if (window.angular) { angular.element(arguments[0]).triggerHandler('change'); }",
+                                sel_el
+                            )
+                            log_container.info(f"⛽ Combustível selecionado: {escolhido.strip()}")
+                except Exception as e_comb:
+                    log_container.warning(f"⚠️ Aviso ao selecionar combustível: {e_comb}")
 
-                    if not escolhido:
-                        for opt in sel_obj.options:
-                            val_o = opt.get_attribute("value") or ""
-                            if val_o and "?" not in val_o and opt.text.strip():
-                                escolhido = opt.text
-                                break
-
-                    if escolhido:
-                        sel_obj.select_by_visible_text(escolhido)
-                        driver.execute_script(
-                            "arguments[0].dispatchEvent(new Event('change', { bubbles: true }));"
-                            "if (window.angular) { angular.element(arguments[0]).triggerHandler('change'); }",
-                            sel_el
-                        )
-                        log_container.info(f"⛽ Combustível selecionado: {escolhido.strip()}")
-            except Exception as e_comb:
-                log_container.warning(f"⚠️ Aviso ao selecionar combustível: {e_comb}")
-
-            try:
-                el_forn = wait.until(EC.element_to_be_clickable((By.XPATH, XP_FORNECEDOR)))
-                el_forn.click()
-                inp_f = el_forn.find_element(By.XPATH, ".//input")
-                inp_f.send_keys(Keys.CONTROL + "a")
-                inp_f.send_keys(Keys.BACKSPACE)
-                digitar_selectize(inp_f, FORNECEDOR)
-                xp_opc_forn = "//div[contains(@class,'selectize-dropdown-content') and not(contains(@style,'display: none'))]//div[contains(@class,'option')]"
                 try:
-                    WebDriverWait(driver, 2.0).until(EC.element_to_be_clickable((By.XPATH, xp_opc_forn)))
-                except TimeoutException:
+                    el_forn = wait.until(EC.element_to_be_clickable((By.XPATH, XP_FORNECEDOR)))
+                    el_forn.click()
+                    inp_f = el_forn.find_element(By.XPATH, ".//input")
+                    inp_f.send_keys(Keys.CONTROL + "a")
+                    inp_f.send_keys(Keys.BACKSPACE)
+                    digitar_selectize(inp_f, FORNECEDOR)
+                    xp_opc_forn = "//div[contains(@class,'selectize-dropdown-content') and not(contains(@style,'display: none'))]//div[contains(@class,'option')]"
+                    try:
+                        WebDriverWait(driver, 2.0).until(EC.element_to_be_clickable((By.XPATH, xp_opc_forn)))
+                    except TimeoutException:
+                        pass
+                    opcoes_f = driver.find_elements(By.XPATH, xp_opc_forn)
+                    if opcoes_f:
+                        opcoes_f[0].click()
+                    else:
+                        inp_f.send_keys(Keys.ENTER)
+                except Exception as e_forn:
+                    log_container.warning(f"⚠️ Aviso ao selecionar fornecedor: {e_forn}")
+
+                try:
+                    set_angular(driver, driver.find_element(By.XPATH, XP_DOC), cupom_str)
+                except Exception:
                     pass
-                opcoes_f = driver.find_elements(By.XPATH, xp_opc_forn)
-                if opcoes_f:
-                    opcoes_f[0].click()
-                else:
-                    inp_f.send_keys(Keys.ENTER)
-            except Exception as e_forn:
-                log_container.warning(f"⚠️ Aviso ao selecionar fornecedor: {e_forn}")
 
-            try:
-                set_angular(driver, driver.find_element(By.XPATH, XP_DOC), cupom_str)
-            except Exception:
-                pass
-
-            salvo, nota_save = False, ""
-            try:
                 salvo, nota_save = salvar_formulario(driver, wait, log_container, exigir_sair_do_novo=True)
-            except Exception as e_save:
-                nota_save = f"Erro ao salvar: {e_save}"
-                log_container.error(f"❌ Erro ao salvar {placa_str}: {e_save}")
+                fechar_alerta_se_existir(driver, log_container)
 
-            fechar_alerta_se_existir(driver, log_container)
+                if salvo:
+                    registrar(idx, 'Criado Novo', 'Lançado com sucesso' + (f" — {nota_save}" if nota_save else ""), 'criados', t_ini)
+                else:
+                    registrar(idx, 'Erro', nota_save or 'Falha ao salvar', 'erros', t_ini)
+                idx += 1
 
-            if salvo:
-                registrar(idx, 'Criado Novo', 'Lançado com sucesso' + (f" — {nota_save}" if nota_save else ""), 'criados', t_ini)
-            else:
-                registrar(idx, 'Erro', nota_save or 'Falha ao salvar', 'erros', t_ini)
+            except Exception as e_item:
+                if stop_flag_path and os.path.exists(stop_flag_path):
+                    break
+                auto_retomadas += 1
+                if auto_retomadas > MAX_AUTO_RETOMADAS:
+                    log_container.error(f"❌ Limite de {MAX_AUTO_RETOMADAS} retomadas automáticas atingido no item {idx + 1}: {e_item}")
+                    registrar(idx, 'Erro', f"Falha após {MAX_AUTO_RETOMADAS} retomadas: {e_item}", 'erros', t_ini)
+                    auto_retomadas = 0
+                    idx += 1
+                    continue
 
-        progress_bar.progress(1.0, text="Concluído")
-        log_container.success("🎉 Processamento e conciliação finalizados!")
+                log_container.warning(
+                    f"♻️ Falha no item {idx + 1}/{total_registros} ({e_item}). "
+                    f"Reiniciando navegador e retomando sozinho ({auto_retomadas}/{MAX_AUTO_RETOMADAS})..."
+                )
+                try:
+                    driver.quit()
+                except Exception:
+                    pass
+                time.sleep(2.0)
+                driver = criar_driver()
+                wait = WebDriverWait(driver, 15)
+                ultima_placa_filtrada = ""
+                try:
+                    _fazer_login_zuq(driver, wait, URL_ZUQ, USUARIO, SENHA, log_container)
+                except Exception as e_relogin:
+                    log_container.error(f"⚠️ Falha ao relogar na retomada automática: {e_relogin}")
+
+        if idx >= total_registros and not (stop_flag_path and os.path.exists(stop_flag_path)):
+            concluido_sem_falha = True
+            progress_bar.progress(1.0, text="Concluído")
+            log_container.success("🎉 Processamento e conciliação finalizados!")
 
     except Exception as e:
         log_container.error(f"❌ Erro crítico (progresso salvo no checkpoint): {e}")
@@ -1767,6 +1784,8 @@ def lancar_no_zuq(df, URL_ZUQ, USUARIO, SENHA, FORNECEDOR, log_container, progre
             driver.quit()
         except Exception:
             pass
+        if concluido_sem_falha and session_uid:
+            limpar_checkpoint(session_uid)
 
     return df_relatorio, tempo_total_atual()
 
@@ -1953,7 +1972,8 @@ if verificar_senha():
                     _sem_km = _df0[_df0['km'].astype(str).str.strip() == ""]
                     if not _sem_km.empty:
                         with st.expander(f"🔎 {len(_sem_km)} linhas sem KM: texto bruto lido do PDF"):
-                            st.code("\n".join(_sem_km['linha_bruta'].astype(str).head(15)), language=None)
+                            st.code("
+".join(_sem_km['linha_bruta'].astype(str).head(15)), language=None)
 
                 with st.form("form_edicao_dados", border=False):
                     df_editado = st.data_editor(
@@ -2071,7 +2091,9 @@ if verificar_senha():
 
         log_container = st.container(height=185, border=True)
         if not (btn_iniciar or btn_retomar or btn_checkup_km) and st.session_state.get("log_hist"):
-            log_container.markdown("\n\n".join(msg for _, msg in st.session_state["log_hist"][-35:]))
+            log_container.markdown("
+
+".join(msg for _, msg in st.session_state["log_hist"][-35:]))
 
         if btn_checkup_km:
             if df_para_processar is None or df_para_processar.empty:
